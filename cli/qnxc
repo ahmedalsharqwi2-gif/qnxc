@@ -473,7 +473,7 @@ def serve(root, port=0, quiet=False):
                 elif path == "/graph.json":
                     with open(os.path.join(root, "run.json")) as fh:
                         meta = json.load(fh)
-                    meta["run_dir"] = root
+                    meta["run_dir"] = os.path.relpath(root, os.getcwd())
                     m = analyse(read_trace(root),
                                 {p["pid"]: p["name"] for p in meta["procs"] if p["pid"] > 0},
                                 {p["pid"]: p.get("exit") for p in meta["procs"]

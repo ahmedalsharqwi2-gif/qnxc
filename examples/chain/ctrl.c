@@ -35,7 +35,7 @@ int main(void)
 
         if (act == -1) {
             int tries;
-            for (tries = 0; tries < 100 && act == -1; tries++) {
+            for (tries = 0; tries < 200 && act == -1; tries++) {
                 act = name_open(ACT_NAME, 0);
                 if (act == -1)
                     usleep(10000);

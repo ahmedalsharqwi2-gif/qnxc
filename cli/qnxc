@@ -96,6 +96,7 @@ class Runner:
         self.started = {}
         self.run_dir = None
         self.t0 = None
+        self.missing = []
 
     def prepare(self):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -128,9 +129,10 @@ class Runner:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
-            except FileNotFoundError:
-                log.write(("qnxc: cannot execute %s\n" % spec["cmd"][0]).encode())
+            except (FileNotFoundError, PermissionError) as exc:
+                log.write(("qnxc: cannot execute %s: %s\n" % (spec["cmd"][0], exc)).encode())
                 log.close()
+                self.missing.append((spec["name"], spec["cmd"][0]))
                 self.procs.append({"name": spec["name"], "pid": -1, "proc": None,
                                    "cmd": spec["cmd"], "log": log.name,
                                    "daemon": bool(spec.get("daemon", False)),
@@ -161,6 +163,8 @@ class Runner:
             time.sleep(0.12)
         timed_out = bool(self.running())
         self.wall_s = time.time() - self.t0
+        still_up = {p["pid"] for p in self.procs
+                    if p["proc"] and p["proc"].poll() is None}
         self.kill()
         for p in self.procs:
             if p["proc"]:
@@ -168,7 +172,8 @@ class Runner:
                     p["proc"].wait(timeout=2)
                 except Exception:
                     pass
-                p["exit"] = p["proc"].returncode
+                # a process we stopped ourselves is not a failure of the program
+                p["exit"] = None if p["pid"] in still_up else p["proc"].returncode
         return timed_out
 
     def kill(self):
@@ -407,6 +412,104 @@ def timeouts(m):
             if s["end"] and s["end"]["kind"] == "send.timeout"]
 
 
+# -------------------------------------------------------------------- graph
+
+
+def graph_payload(m, meta, timed_out):
+    procs = []
+    for pid, name in m.pid_names.items():
+        state, detail = proc_state(m, pid)
+        procs.append({"name": name, "pid": pid, "state": state, "detail": detail})
+    edges, ok_seen = [], set()
+    for s in m.sends:
+        peer = m.conns.get((s["pid"], s["coid"]))
+        if not peer:
+            continue
+        a = m.pid_names.get(s["pid"])
+        b = m.pid_names.get(peer[0])
+        if not a or not b or a == b:
+            continue
+        if s["end"] is None:
+            edges.append({"from": a, "to": b, "kind": "hang"})
+        elif (a, b) not in ok_seen:
+            edges.append({"from": a, "to": b, "kind": "ok"})
+            ok_seen.add((a, b))
+    hang_pairs = {(e["from"], e["to"]) for e in edges if e["kind"] == "hang"}
+    edges = [e for e in edges if e["kind"] == "hang" or (e["from"], e["to"]) not in hang_pairs]
+    return {
+        "run_dir": meta["run_dir"],
+        "config": os.path.basename(meta["config"]),
+        "verdict": ("hang" if hangs(m) else "failed" if (failures(m) or bad_exits(m))
+                    else "timeout" if timeouts(m) else "clean"),
+        "wall_s": meta["wall_s"],
+        "timeout_ms": meta["timeout_ms"],
+        "killed": timed_out,
+        "sends": len(m.sends),
+        "replies": len(m.replies),
+        "procs": procs,
+        "edges": edges,
+        "hangs": hangs(m),
+        "timeouts": timeouts(m),
+        "failures": failures(m),
+        "bad_exits": bad_exits(m),
+    }
+
+
+def serve(root, port=0, quiet=False):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    html_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "web", "index.html")
+    with open(html_path, "rb") as fh:
+        page = fh.read()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            try:
+                if path in ("/", "/index.html"):
+                    body, ctype = page, "text/html; charset=utf-8"
+                elif path == "/graph.json":
+                    with open(os.path.join(root, "run.json")) as fh:
+                        meta = json.load(fh)
+                    meta["run_dir"] = root
+                    m = analyse(read_trace(root),
+                                {p["pid"]: p["name"] for p in meta["procs"] if p["pid"] > 0},
+                                {p["pid"]: p.get("exit") for p in meta["procs"]
+                                 if p["pid"] > 0 and not p.get("daemon")},
+                                {p["pid"]: os.path.join(root, "logs", p["name"] + ".log")
+                                 for p in meta["procs"] if p["pid"] > 0})
+                    body = json.dumps(graph_payload(m, meta, meta.get("timed_out", False))).encode()
+                    ctype = "application/json"
+                else:
+                    self.send_error(404)
+                    return
+            except Exception as exc:  # a view must never take the server down
+                body = json.dumps({"error": str(exc)}).encode()
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = "http://127.0.0.1:%d/" % srv.server_address[1]
+    if not quiet:
+        print("qnxc view: %s   (ctrl-c to stop)" % url, flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
 # ------------------------------------------------------------------- render
 
 
@@ -530,6 +633,15 @@ def cmd_run(args):
 
     signal.signal(signal.SIGINT, on_signal)
     runner.launch()
+    if runner.missing:
+        runner.kill()
+        print("qnxc: cannot run this program set.", file=sys.stderr)
+        for name, cmd in runner.missing:
+            print("  %s: binary %s not found or not executable" % (name, cmd), file=sys.stderr)
+        where = os.path.dirname(os.path.abspath(cmd)) or "."
+        hint = os.path.relpath(where, os.getcwd())
+        print("  build it first:  make -C %s" % hint, file=sys.stderr)
+        return 2
     timed_out = runner.wait(view=args.view)
     meta = runner.save_meta(timed_out)
     meta["run_dir"] = os.path.relpath(runner.run_dir, os.getcwd())
@@ -546,6 +658,9 @@ def cmd_run(args):
     else:
         print(render_text(m, meta, timed_out))
     bad = hangs(m) or timeouts(m) or failures(m) or bad_exits(m)
+    if args.serve:
+        print()
+        serve(runner.root, args.port)
     return 1 if bad else 0
 
 
@@ -577,10 +692,19 @@ def main(argv):
     r.add_argument("dir")
     r.add_argument("--config", default="qnxc.json")
     r.add_argument("--timeout", type=int, default=0, help="run timeout in ms")
-    r.add_argument("--view", action="store_true", help="live wait-for graph while running")
+    r.add_argument("--view", action="store_true", help="live text state while running")
+    r.add_argument("--serve", action="store_true",
+                   help="after the run, serve the wait-for graph view on 127.0.0.1")
     r.add_argument("--json", action="store_true")
+    r.add_argument("--port", type=int, default=0)
     r.add_argument("--no-color", action="store_true")
     r.add_argument("--color", action="store_true", help="force colour even when not a tty")
+
+    v = sub.add_parser("view", help="serve the wait-for graph for a run")
+    v.add_argument("run_dir")
+    v.add_argument("--port", type=int, default=0)
+    v.add_argument("--no-color", action="store_true")
+    v.add_argument("--color", action="store_true")
 
     p = sub.add_parser("report", help="re-render a finished run")
     p.add_argument("run_dir")
@@ -597,6 +721,8 @@ def main(argv):
         USE_COLOR = False
     if args.cmd == "run":
         return cmd_run(args)
+    if args.cmd == "view":
+        return serve(os.path.abspath(args.run_dir), args.port)
     return cmd_report(args)
 
 

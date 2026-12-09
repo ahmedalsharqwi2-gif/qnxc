@@ -60,7 +60,7 @@ int main(int argc, char **argv)
             n = atoi(argv[i]);
     }
 
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 200; i++) {
         coid = name_open(PUMP_NAME, 0);
         if (coid != -1)
             break;

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>qnxc - wait-for graph</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font:14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background:#0e1117; color:#d7dae0; }
+  header { padding:14px 20px; border-bottom:1px solid #1e242e; display:flex; gap:18px;
+           align-items:baseline; }
+  header b { font-size:15px; letter-spacing:.02em; }
+  header .dim { color:#6e7681; }
+  main { display:flex; height:calc(100vh - 52px); }
+  #stage { flex:1; position:relative; }
+  aside { width:340px; border-left:1px solid #1e242e; padding:18px 20px; overflow:auto; }
+  .verdict { font-weight:700; letter-spacing:.04em; }
+  .hang { color:#ff5f56 } .clean { color:#50dc64 } .failed { color:#ffbd2e }
+  .timeout { color:#ffbd2e }
+  .node rect { fill:#161b23; stroke:#2b3340; stroke-width:1.5; rx:10 }
+  .node.blocked rect { stroke:#ff5f56 }
+  .node.idle rect { stroke:#2b3340 }
+  .node.gone rect { stroke:#6e7681; stroke-dasharray:4 3 }
+  .node text.name { fill:#e6e9ef; font-size:14px; font-weight:700 }
+  .node text.state { fill:#8b949e; font-size:11px }
+  .node text.site { fill:#6e7681; font-size:10.5px }
+  .node:hover rect { fill:#1b222c }
+  .node.sel rect { stroke:#58a6ff; stroke-width:2 }
+  .edge { fill:none; stroke-width:1.8; marker-end:url(#arrow) }
+  .edge.hang { stroke:#ff5f56 }
+  .edge.ok { stroke:#2b3340 }
+  aside h3 { margin:0 0 6px; font-size:12px; letter-spacing:.08em; color:#8b949e;
+             text-transform:uppercase }
+  aside .kv { margin:0 0 14px }
+  aside .kv div { display:flex; gap:8px }
+  aside .kv span:first-child { color:#6e7681; min-width:78px }
+  code { color:#c9d1d9; background:#161b23; padding:1px 5px; border-radius:4px }
+  .culprit { border:1px solid #ff5f56; border-radius:8px; padding:10px 12px;
+             background:#1d1416; margin:0 0 14px }
+  .legend { color:#6e7681; font-size:11.5px }
+</style>
+</head>
+<body>
+<header>
+  <b>qnxc</b>
+  <span class="dim" id="run">wait-for graph</span>
+  <span class="dim" id="meta"></span>
+  <span class="verdict" id="verdict"></span>
+</header>
+<main>
+  <div id="stage"><svg id="svg" width="100%" height="100%">
+    <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7"
+      markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#ff5f56"/></marker>
+      <marker id="arrowok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7"
+      markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2b3340"/></marker>
+    </defs>
+    <g id="edges"></g><g id="nodes"></g>
+  </svg></div>
+  <aside>
+    <h3>selected</h3>
+    <div id="panel" class="dim">click a process</div>
+    <h3 style="margin-top:22px">legend</h3>
+    <div class="legend">
+      red border: blocked waiting for a reply<br>
+      grey: idle in MsgReceive<br>
+      dashed: process gone<br>
+      arrow: a request that never got its reply
+    </div>
+  </aside>
+</main>
+<script>
+const S = {data:null, sel:null};
+const NS = "http://www.w3.org/2000/svg";
+function el(t, a) { const e = document.createElementNS(NS, t);
+  for (const k in a) e.setAttribute(k, a[k]); return e; }
+
+function layers(procs, edges) {
+  const byName = Object.fromEntries(procs.map(p => [p.name, p]));
+  const depth = Object.fromEntries(procs.map(p => [p.name, 0]));
+  for (let i = 0; i < procs.length; i++)
+    for (const e of edges)
+      if (byName[e.from] && byName[e.to])
+        depth[e.from] = Math.max(depth[e.from], depth[e.to] + 1);
+  return depth;
+}
+
+function draw() {
+  const d = S.data; if (!d) return;
+  const W = document.getElementById("svg").clientWidth;
+  const H = document.getElementById("svg").clientHeight;
+  const bw = 168, bh = 76;
+  const depth = layers(d.procs, d.edges);
+  const cols = {};
+  d.procs.forEach(p => { (cols[depth[p.name]] = cols[depth[p.name]] || []).push(p); });
+  const keys = Object.keys(cols).map(Number).sort((a,b) => a-b);
+  const pos = {};
+  const colW = Math.min(300, (W - 80) / Math.max(keys.length, 1));
+  keys.forEach((k, ci) => {
+    const list = cols[k];
+    list.forEach((p, ri) => {
+      const x = 60 + ci * colW;
+      const y = H/2 - (list.length*bh + (list.length-1)*46)/2 + ri*(bh+46);
+      pos[p.name] = {x, y};
+    });
+  });
+  const eg = document.getElementById("edges"); eg.innerHTML = "";
+  const ng = document.getElementById("nodes"); ng.innerHTML = "";
+  for (const e of d.edges) {
+    const a = pos[e.from], b = pos[e.to]; if (!a || !b) continue;
+    const x1 = a.x + bw, y1 = a.y + bh/2, x2 = b.x, y2 = b.y + bh/2;
+    const mx = (x1 + x2) / 2;
+    const path = el("path", {d:`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,
+      class:"edge " + (e.kind === "ok" ? "ok" : "hang")});
+    if (e.kind === "ok") path.setAttribute("marker-end", "url(#arrowok)");
+    eg.appendChild(path);
+  }
+  for (const p of d.procs) {
+    const {x, y} = pos[p.name];
+    const cls = p.state === "REPLY-blocked" ? "blocked"
+              : p.state === "exited" ? "gone" : "idle";
+    const g = el("g", {class:`node ${cls}` + (S.sel === p.name ? " sel" : ""),
+                       transform:`translate(${x},${y})`, tabindex:0});
+    g.appendChild(el("rect", {width:bw, height:bh}));
+    const n = el("text", {class:"name", x:12, y:22}); n.textContent = p.name;
+    const s = el("text", {class:"state", x:12, y:42}); s.textContent = p.state;
+    const site = el("text", {class:"site", x:12, y:60});
+    site.textContent = (p.detail || "").replace(/ -> .*/, "");
+    g.append(n, s, site);
+    g.addEventListener("click", () => { S.sel = p.name; draw(); panel(p); });
+    ng.appendChild(g);
+  }
+}
+
+function panel(p) {
+  const d = S.data;
+  const hang = d.hangs.find(h => h.sender === p.name);
+  const leak = d.hangs.find(h => h.peer === p.name && h.kind === "reply-leak");
+  const box = document.getElementById("panel");
+  let html = `<div class="kv"><div><span>name</span><b>${p.name}</b></div>
+    <div><span>pid</span>${p.pid}</div>
+    <div><span>state</span>${p.state}</div>
+    <div><span>at</span><code>${p.detail || "-"}</code></div></div>`;
+  if (leak) html += `<div class="culprit"><b>root cause</b><br>
+    received at <code>${leak.receive_at}</code> and never replied.<br>
+    ${leak.same_site_replies} earlier message(s) received at that same site were answered,
+    so one path skips the reply.</div>`;
+  if (hang && hang.kind === "peer-blocked-upstream")
+    html += `<div class="kv"><div><span>waiting</span>this process is itself blocked in a
+      send at <code>${hang.peer_at}</code>, waiting on ${hang.peer_waiting_on}</div></div>`;
+  box.className = "";
+  box.innerHTML = html;
+}
+
+function head() {
+  const d = S.data;
+  document.getElementById("run").textContent = d.run_dir;
+  document.getElementById("meta").textContent =
+    `${d.sends} sends, ${d.replies} replies, wall ${d.wall_s}s`;
+  const v = document.getElementById("verdict");
+  v.className = "verdict " + d.verdict;
+  v.textContent = d.verdict === "hang"
+    ? `HANG - ${d.hangs.length} request(s) never got a reply`
+    : d.verdict.toUpperCase();
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/graph.json", {cache:"no-store"});
+    S.data = await r.json();
+    head(); draw();
+    if (S.sel) { const p = S.data.procs.find(x => x.name === S.sel); if (p) panel(p); }
+  } catch (e) {}
+  setTimeout(tick, 500);
+}
+tick();
+window.addEventListener("resize", draw);
+</script>
+</body>
+</html>

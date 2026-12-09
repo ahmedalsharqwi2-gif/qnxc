@@ -2,10 +2,18 @@
 
 Run QNX message-passing code on the host, and see where it hangs.
 
-`qnxc` compiles a QNX server and its clients unchanged on Linux, runs them as real
-processes, and reports every request that never gets a reply: which process sent it,
-which `MsgReceive` received it, which site answered every other message, and which
-hop is stuck behind it.
+`qnxc` runs a QNX message-passing server and its clients as real processes on Linux,
+and reports every request that never gets a reply: which process sent it, which
+`MsgReceive` received it, which site answered every other message, and which hop is
+stuck behind it.
+
+It implements the raw message-passing subset: `ChannelCreate`, `ConnectAttach`,
+`ConnectDetach`, `name_attach`, `name_open`, `name_close`, `MsgSend`, `MsgReceive`,
+`MsgReply`, `MsgError`, `TimerTimeout` (send and receive timeouts) and `SchedSet`.
+It does **not** provide pulses or `sigevent` delivery, the dispatch layer
+(`dispatch_create`, `resmgr_attach`, `dispatch_block`), the resource manager framework,
+receive thread pools, interrupt handling, or priorities. A server that uses any of
+those will not compile against qnxc as it stands; the limits section says the same.
 
 ```
 $ ./cli/qnxc run examples/chain --config leak.json

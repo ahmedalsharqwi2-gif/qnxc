@@ -19,7 +19,7 @@ int main(int argc, char **argv)
 
     if (argc > 1) n = atoi(argv[1]);
 
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 200; i++) {
         coid = name_open(CTRL_NAME, 0);
         if (coid != -1)
             break;

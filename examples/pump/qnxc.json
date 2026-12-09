@@ -16,7 +16,7 @@
         "./probe",
         "3"
       ],
-      "delay_ms": 150
+      "delay_ms": 300
     }
   ]
 }

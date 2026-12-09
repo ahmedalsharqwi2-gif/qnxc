@@ -379,10 +379,11 @@ int TimerTimeout(clockid_t id, int flags, const struct sigevent *notify,
     return 0;
 }
 
-int SchedSet(pid_t tid, int policy, const struct sched_param *param)
+int SchedSet(pid_t pid, int tid, int policy, const struct sched_param *param)
 {
     trace_ev("sched.set", ",\"policy\":%d,\"prio\":%d", policy,
              param ? param->sched_priority : -1);
+    (void)pid;
     (void)tid;
     return 0;
 }

@@ -1,0 +1,9 @@
+{
+  "run": { "timeout_ms": 20000 },
+  "procs": [
+    { "name": "cslog", "cmd": ["./cslog"], "daemon": true },
+    { "name": "actuator", "cmd": ["./actuator", "-s", "normal", "-b", "100", "-e", "160"], "daemon": true, "delay_ms": 400 },
+    { "name": "controller", "cmd": ["./controller", "-s", "normal", "-b", "100", "-e", "160"], "daemon": true, "delay_ms": 400 },
+    { "name": "sensor", "cmd": ["./sensor", "-s", "normal", "-b", "100", "-e", "160", "-n", "12"], "delay_ms": 900 }
+  ]
+}

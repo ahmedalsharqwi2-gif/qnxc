@@ -16,6 +16,11 @@
 #include <sys/types.h>
 #include <time.h>
 
+/* QNX returns EOK (0) from the calls that report success this way. */
+#ifndef EOK
+#define EOK 0
+#endif
+
 typedef int32_t rcvid_t;
 typedef int32_t coid_t;
 
@@ -68,7 +73,7 @@ int  MsgError(rcvid_t rcvid, int error);
 
 int  TimerTimeout(clockid_t id, int flags, const struct sigevent *notify,
                   const uint64_t *ntimeout, uint64_t *otimeout);
-int  SchedSet(pid_t tid, int policy, const struct sched_param *param);
+int  SchedSet(pid_t pid, int tid, int policy, const struct sched_param *param);
 
 /* qnxc call-site capture. Each of these forwards to the real implementation and
  * records the caller's file and line in the run trace, so a hang can be pointed

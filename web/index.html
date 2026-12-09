@@ -147,7 +147,7 @@ function panel(p) {
     <div><span>at</span><code>${p.detail || "-"}</code></div></div>`;
   if (leak) html += `<div class="culprit"><b>root cause</b><br>
     received at <code>${leak.receive_at}</code> and never replied.<br>
-    ${leak.same_site_replies} earlier message(s) received at that same site were answered,
+    ${leak.same_site_replies} earlier message${leak.same_site_replies === 1 ? "" : "s"} received at that same site ${leak.same_site_replies === 1 ? "was" : "were"} answered,
     so one path skips the reply.</div>`;
   if (hang && hang.kind === "peer-blocked-upstream")
     html += `<div class="kv"><div><span>waiting</span>this process is itself blocked in a
@@ -160,7 +160,7 @@ function head() {
   const d = S.data;
   document.getElementById("run").textContent = d.run_dir;
   document.getElementById("meta").textContent =
-    `${d.sends} sends, ${d.replies} replies, wall ${d.wall_s}s`;
+    `${d.sends} send${d.sends === 1 ? "" : "s"}, ${d.replies} repl${d.replies === 1 ? "y" : "ies"}, wall ${d.wall_s}s`;
   const v = document.getElementById("verdict");
   v.className = "verdict " + d.verdict;
   v.textContent = d.verdict === "hang"
@@ -168,11 +168,14 @@ function head() {
     : d.verdict.toUpperCase();
 }
 
+const preset = new URLSearchParams(location.search).get("sel");
 async function tick() {
   try {
     const r = await fetch("/graph.json", {cache:"no-store"});
     S.data = await r.json();
-    head(); draw();
+    head();
+    if (preset && !S.sel) S.sel = preset;
+    draw();
     if (S.sel) { const p = S.data.procs.find(x => x.name === S.sel); if (p) panel(p); }
   } catch (e) {}
   setTimeout(tick, 500);

@@ -2,8 +2,11 @@
 """qnxc - run QNX message-passing code on the host and see where it hangs.
 
 Usage:
-  qnxc run <dir> [--config FILE] [--timeout MS] [--view] [--json] [--no-color]
+  qnxc init [dir] [--force]
+  qnxc run <dir> [--config FILE] [--timeout MS] [--view] [--serve] [--json] [--no-color]
+  qnxc view <run-dir> [--port N]
   qnxc report <run-dir> [--json] [--no-color]
+  qnxc export <run-dir> [out.svg|out.html]
 
 A run directory holds qnxc.json:
 
@@ -62,6 +65,65 @@ def cyan(t):
 
 
 # --------------------------------------------------------------------- config
+
+
+# ----------------------------------------------------------------------- init
+
+
+def scan_sources(target):
+    """Classify the QNX programs in target by what they call: a server attaches a
+    name, a client opens one or sends. Order matters when the set is started:
+    servers first, then the programs that are both, then the pure clients."""
+    servers, both, clients = [], [], []
+    for name in sorted(os.listdir(target)):
+        if not name.endswith(".c"):
+            continue
+        try:
+            with open(os.path.join(target, name), errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        stem = name[:-2]
+        attaches = "name_attach" in text
+        sends = "MsgSend" in text or "name_open" in text
+        if attaches and sends:
+            both.append(stem)
+        elif attaches:
+            servers.append(stem)
+        elif sends:
+            clients.append(stem)
+    return servers, both, clients
+
+
+def cmd_init(args):
+    target = os.path.abspath(args.dir)
+    if not os.path.isdir(target):
+        sys.exit("qnxc: %s is not a directory" % args.dir)
+    cfg_path = os.path.join(target, "qnxc.json")
+    if os.path.exists(cfg_path) and not args.force:
+        print("qnxc: %s already exists (--force overwrites it)" % cfg_path, file=sys.stderr)
+        return 1
+    servers, both, clients = scan_sources(target)
+    if not (servers or both or clients):
+        print("qnxc: no QNX message-passing sources in %s" % args.dir, file=sys.stderr)
+        print("  looked for *.c that call name_attach, name_open or MsgSend", file=sys.stderr)
+        return 1
+    procs = [{"name": n, "cmd": ["./" + n]} for n in servers + both]
+    procs += [{"name": n, "cmd": ["./" + n], "delay_ms": 200} for n in clients]
+    cfg = {"run": {"timeout_ms": DEFAULT_TIMEOUT_MS}, "procs": procs}
+    with open(cfg_path, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    print("wrote %s" % os.path.relpath(cfg_path, os.getcwd()))
+    print("  %d procs: %s" % (len(procs), ", ".join(p["name"] for p in procs)))
+    missing = [p["name"] for p in procs
+               if not (os.access(os.path.join(target, p["name"]), os.X_OK))]
+    if missing:
+        print("  not built yet: %s" % ", ".join(missing))
+        print("  build them, then:  qnxc run %s" % args.dir)
+    else:
+        print("  next:  qnxc run %s" % args.dir)
+    return 0
 
 
 def load_config(target, config_name):
@@ -256,8 +318,12 @@ class Model(object):
         self.conns = {}
         self.names = {}
         self.sends = []
-        self.recvs = {}
-        self.replies = {}
+        # Receives are a list in arrival order, not a dict: an rcvid only names
+        # one pending message inside one process, and a serial server sees the
+        # same rcvid again for its next request, so a dict keyed by rcvid would
+        # collapse six receives into one and undercount replies.
+        self.recvs = []
+        self.reply_count = 0
         self.last_recv_wait = {}
         self.sched = {}
         self.exit_codes = {}
@@ -299,13 +365,19 @@ def analyse(events, pid_names, exit_codes=None, logs=None):
         elif ev == "recv.wait":
             m.last_recv_wait[pid] = (e["chid"], e.get("at", "?"), e["t"])
         elif ev == "recv.msg":
-            m.recvs[e["rcvid"]] = {"pid": pid, "chid": e["chid"],
-                                   "from_pid": e["from_pid"], "seq": e.get("seq"),
-                                   "at": e.get("at", "?"), "t": e["t"],
-                                   "nbytes": e.get("nbytes")}
+            m.recvs.append({"pid": pid, "rcvid": e["rcvid"], "chid": e["chid"],
+                            "from_pid": e["from_pid"], "seq": e.get("seq"),
+                            "at": e.get("at", "?"), "t": e["t"],
+                            "nbytes": e.get("nbytes"), "replied": False})
         elif ev in ("reply", "error"):
-            m.replies[e["rcvid"]] = {"kind": ev, "status": e.get("status"),
-                                     "at": e.get("at", "?"), "t": e["t"]}
+            # A reply answers the oldest outstanding receive with that rcvid in
+            # that process, which is the message the kernel still had pending.
+            m.reply_count += 1
+            for r in m.recvs:
+                if r["pid"] == pid and r["rcvid"] == e["rcvid"] and not r["replied"]:
+                    r["replied"] = True
+                    r["reply_kind"] = ev
+                    break
         elif ev == "sched.set":
             m.sched[pid] = (e.get("policy"), e.get("prio"))
     return m
@@ -319,15 +391,17 @@ def proc_state(m, pid):
         who = m.pid_names.get(peer[0], "?") if peer else "?"
         chid = peer[1] if peer else "?"
         return "REPLY-blocked", "%s -> %s chid %s" % (s["at"], who, chid)
-    handling = [r for rv, r in m.recvs.items() if r["pid"] == pid and rv not in m.replies]
-    if handling:
+    # A process holding an unanswered receive is only HANDLING if it has not
+    # gone back to MsgReceive since; a server that dropped the message and is
+    # waiting again is idle, and the leak shows up as the root cause instead.
+    handling = [r for r in m.recvs if r["pid"] == pid and not r["replied"]]
+    wait = m.last_recv_wait.get(pid)
+    if handling and (wait is None or wait[2] < handling[-1]["t"]):
         r = handling[-1]
         return "HANDLING", "rcvid %s from %s at %s" % (
-            [rv for rv, x in m.recvs.items() if x is r][0],
-            m.pid_names.get(r["from_pid"], "?"), r["at"])
+            r["rcvid"], m.pid_names.get(r["from_pid"], "?"), r["at"])
     if pid in m.exit_codes:
         return "exited", "status %s" % m.exit_codes[pid]
-    wait = m.last_recv_wait.get(pid)
     if wait:
         return "RECEIVE-waiting", "chid %s at %s" % (wait[0], wait[1])
     return "RUN", ""
@@ -341,9 +415,9 @@ def hangs(m):
             continue
         peer = m.conns.get((s["pid"], s["coid"]))
         rec = None
-        for rv, r in m.recvs.items():
+        for r in m.recvs:
             if r["from_pid"] == s["pid"] and s["seq"] is not None and r["seq"] == s["seq"]:
-                rec = (rv, r)
+                rec = r
                 break
         entry = {"sender": m.pid_names.get(s["pid"], "?"), "sender_pid": s["pid"],
                  "blocked_s": round((last_t - s["t0"]) / 1e9, 3) if last_t else None,
@@ -352,10 +426,9 @@ def hangs(m):
                  "peer_pid": peer[0] if peer else None,
                  "chid": peer[1] if peer else None}
         if rec is not None:
-            rv, r = rec
-            rep = m.replies.get(rv)
-            same_site = sum(1 for k, v in m.replies.items()
-                            if m.recvs.get(k, {}).get("at") == r["at"])
+            r = rec
+            same_site = sum(1 for x in m.recvs
+                            if x["at"] == r["at"] and x["pid"] == r["pid"] and x["replied"])
             entry.update({
                 "kind": "reply-leak",
                 "receive_at": r["at"],
@@ -363,6 +436,19 @@ def hangs(m):
                 "same_site_replies": same_site,
                 "peer_state": proc_state(m, r["pid"])[0],
             })
+            # The hop that received it may be a victim itself: if it is blocked
+            # in its own send, the hang here is a symptom and the cause is
+            # further down, which is the distinction the report draws.
+            upstream = [x for x in m.sends if x["pid"] == r["pid"] and x["end"] is None]
+            if upstream:
+                u = upstream[-1]
+                up_peer = m.conns.get((r["pid"], u["coid"]))
+                entry.update({
+                    "kind": "peer-blocked-upstream",
+                    "peer_at": u["at"],
+                    "peer_waiting_on": m.pid_names.get(up_peer[0], "?") if up_peer else "?",
+                    "peer_waiting_chid": up_peer[1] if up_peer else "?",
+                })
         elif peer is None:
             entry.update({"kind": "unknown-peer"})
         elif (peer[0], peer[1]) not in m.chans:
@@ -446,7 +532,7 @@ def graph_payload(m, meta, timed_out):
         "timeout_ms": meta["timeout_ms"],
         "killed": timed_out,
         "sends": len(m.sends),
-        "replies": len(m.replies),
+        "replies": m.reply_count,
         "procs": procs,
         "edges": edges,
         "hangs": hangs(m),
@@ -613,7 +699,7 @@ def render_json(m, meta, timed_out):
         "procs": [{"name": n, "pid": p, "state": proc_state(m, p)[0],
                    "detail": proc_state(m, p)[1]} for p, n in m.pid_names.items()],
         "sends": len(m.sends),
-        "replies": len(m.replies),
+        "replies": m.reply_count,
         "hangs": hangs(m),
         "timeouts": timeouts(m),
         "failures": failures(m),
@@ -708,6 +794,10 @@ def main(argv):
     r.add_argument("--no-color", action="store_true")
     r.add_argument("--color", action="store_true", help="force colour even when not a tty")
 
+    i = sub.add_parser("init", help="write a starter qnxc.json from a directory of QNX programs")
+    i.add_argument("dir", nargs="?", default=".")
+    i.add_argument("--force", action="store_true", help="overwrite an existing qnxc.json")
+
     v = sub.add_parser("view", help="serve the wait-for graph for a run")
     v.add_argument("run_dir")
     v.add_argument("--port", type=int, default=0)
@@ -721,6 +811,8 @@ def main(argv):
     p.add_argument("--color", action="store_true", help="force colour even when not a tty")
 
     args = ap.parse_args(argv)
+    if args.cmd == "init":
+        return cmd_init(args)
     if args.no_color:
         USE_COLOR = False
     elif getattr(args, "color", False):

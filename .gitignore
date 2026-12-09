@@ -4,5 +4,5 @@ examples/*/ctrl
 examples/*/run
 examples/*/pumpd
 examples/*/probe
-examples/*/.qnxc/
 *.o
+.qnxc/

@@ -440,7 +440,8 @@ def graph_payload(m, meta, timed_out):
         "run_dir": meta["run_dir"],
         "config": os.path.basename(meta["config"]),
         "verdict": ("hang" if hangs(m) else "failed" if (failures(m) or bad_exits(m))
-                    else "timeout" if timeouts(m) else "clean"),
+                    else "timeout" if timeouts(m)
+                    else "incomplete" if timed_out else "clean"),
         "wall_s": meta["wall_s"],
         "timeout_ms": meta["timeout_ms"],
         "killed": timed_out,
@@ -531,6 +532,12 @@ def render_text(m, meta, timed_out):
     fa = failures(m)
     bx = bad_exits(m)
     lines.append("")
+    if timed_out and not h and not to and not fa and not bx:
+        lines.append(yellow("VERDICT  INCOMPLETE") +
+                     "  the run was stopped at its timeout with nothing blocked; "
+                     "check the logs before reading this as clean")
+        return "\n".join(lines)
+
     if not h and not to and not fa and not bx:
         lines.append(green("VERDICT  clean") + dim("  %d sends, all replied" %
                      sum(1 for s in m.sends if s["end"] and s["end"]["kind"] == "send.end")))
@@ -612,7 +619,8 @@ def render_json(m, meta, timed_out):
         "failures": failures(m),
         "bad_exits": bad_exits(m),
         "verdict": ("hang" if hangs(m) else "failed" if (failures(m) or bad_exits(m))
-                    else "timeout" if timeouts(m) else "clean"),
+                    else "timeout" if timeouts(m)
+                    else "incomplete" if timed_out else "clean"),
     }, indent=2)
 
 
@@ -657,7 +665,7 @@ def cmd_run(args):
         print(render_json(m, meta, timed_out))
     else:
         print(render_text(m, meta, timed_out))
-    bad = hangs(m) or timeouts(m) or failures(m) or bad_exits(m)
+    bad = hangs(m) or timeouts(m) or failures(m) or bad_exits(m) or (timed_out and not m.sends)
     if args.serve:
         print()
         serve(runner.root, args.port)

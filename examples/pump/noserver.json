@@ -1,6 +1,14 @@
 {
-  "run": { "timeout_ms": 2000 },
+  "run": {
+    "timeout_ms": 6000
+  },
   "procs": [
-    { "name": "probe", "cmd": ["./probe", "3"] }
+    {
+      "name": "probe",
+      "cmd": [
+        "./probe",
+        "3"
+      ]
+    }
   ]
 }

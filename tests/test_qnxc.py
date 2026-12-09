@@ -169,5 +169,38 @@ class Init(unittest.TestCase):
         self.assertEqual(forced.returncode, 0, forced.stderr)
 
 
+class Export(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.rc, self.run = run("chain", "leak.json")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir)
+
+    def export(self, name):
+        out = os.path.join(self.dir, name)
+        p = subprocess.run([sys.executable, QNXC, "export", self.run["run_dir"], out],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(out) as fh:
+            return fh.read()
+
+    def test_svg_is_standalone_and_names_the_cause(self):
+        body = self.export("graph.svg")
+        self.assertTrue(body.startswith("<svg"))
+        self.assertIn("never replied", body)
+        self.assertNotIn("<script", body)
+        self.assertNotIn("http://", body.split("<svg", 1)[1].replace(
+            "http://www.w3.org/2000/svg", ""))
+
+    def test_html_wraps_the_same_graph(self):
+        body = self.export("graph.html")
+        self.assertIn("<svg", body)
+        self.assertIn("never replied", body)
+        self.assertNotIn("<script", body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

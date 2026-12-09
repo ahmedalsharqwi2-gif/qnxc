@@ -7,6 +7,7 @@ Usage:
   qnxc view <run-dir> [--port N]
   qnxc report <run-dir> [--json] [--no-color]
   qnxc export <run-dir> [out.svg|out.html]
+  qnxc export <run-dir> [out.svg|out.html]
 
 A run directory holds qnxc.json:
 
@@ -542,6 +543,185 @@ def graph_payload(m, meta, timed_out):
     }
 
 
+def _esc(text):
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def proc_order(payload):
+    """Left to right in the direction the requests travel, so the graph reads
+    the way the hang does: caller, then the hops it waits on."""
+    names = [x["name"] for x in payload["procs"]]
+    indeg = dict((n, 0) for n in names)
+    for e in payload["edges"]:
+        if e["from"] in indeg and e["to"] in indeg:
+            indeg[e["to"]] += 1
+    order, remaining = [], list(names)
+    while remaining:
+        pick = None
+        for n in remaining:
+            if indeg.get(n, 0) == 0:
+                pick = n
+                break
+        if pick is None:
+            pick = remaining[0]
+        order.append(pick)
+        remaining.remove(pick)
+        for e in payload["edges"]:
+            if e["from"] == pick and e["to"] in indeg:
+                indeg[e["to"]] -= 1
+    return order
+
+
+VERDICT_COLOUR = {"clean": "#50dc64", "hang": "#ff5f56", "failed": "#ffbd2e",
+                  "timeout": "#ffbd2e", "incomplete": "#ffbd2e"}
+STATE_COLOUR = {"REPLY-blocked": "#ff5f56", "HANDLING": "#56b6c2",
+                "RECEIVE-waiting": "#6e7681", "exited": "#6e7681", "RUN": "#6e7681"}
+
+
+def svg_graph(payload):
+    """A standalone SVG of the wait-for graph: no script, no network, so it
+    drops into a README, a ticket or a slide as one file."""
+    procs = dict((x["name"], x) for x in payload["procs"])
+    order = proc_order(payload)
+    bw, bh, gap, top = 190, 84, 96, 132
+    left = 36
+    width = max(820, left * 2 + len(order) * bw + max(0, len(order) - 1) * gap)
+    notes = []
+    for h in payload["hangs"]:
+        if h.get("kind") == "reply-leak":
+            notes.append("%s received it at %s and never replied." %
+                         (h["receive_pid"], h["receive_at"]))
+            if h.get("same_site_replies"):
+                notes.append("%s answered %d earlier message%s received at that same site." %
+                             (h["receive_pid"], h["same_site_replies"],
+                              "" if h["same_site_replies"] == 1 else "s"))
+        elif h.get("kind") == "peer-blocked-upstream":
+            notes.append("%s is itself blocked in a send at %s, waiting on %s chid %s." %
+                         (h["peer"], h.get("peer_at", "?"), h.get("peer_waiting_on", "?"),
+                          h.get("peer_waiting_chid", "?")))
+        elif h.get("kind") == "no-channel":
+            notes.append("%s has no channel %s: it never called ChannelCreate." %
+                         (h["peer"], h["chid"]))
+        elif h.get("kind") == "not-received":
+            notes.append("%s never received it: no MsgReceive returned it." % h["peer"])
+    for t in payload["timeouts"]:
+        notes.append("%s at %s: ETIMEDOUT." % (t["sender"], t["send_at"]))
+    for f in payload["failures"]:
+        notes.append("%s at %s: %s." % (f["sender"], f["send_at"], f["err"]))
+    for b in payload["bad_exits"]:
+        notes.append("%s exited %s." % (b["name"], b["exit"]))
+    height = top + bh + 54 + 22 * max(1, len(notes)) + 24
+
+    pos = {}
+    for i, name in enumerate(order):
+        pos[name] = (left + i * (bw + gap), top)
+
+    out = []
+    out.append('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
+               'viewBox="0 0 %d %d" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace">'
+               % (width, height, width, height))
+    out.append('<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" '
+               'markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" '
+               'fill="context-stroke"/></marker></defs>')
+    out.append('<rect width="100%" height="100%" fill="#10131a"/>')
+    verdict = payload["verdict"]
+    out.append('<text x="36" y="42" fill="#e8ebf0" font-size="17">%s</text>' %
+               _esc(payload["run_dir"]))
+    out.append('<text x="36" y="70" fill="#8b93a3" font-size="14">%s sends, %s replies, wall %ss</text>'
+               % (payload["sends"], payload["replies"], payload["wall_s"]))
+    out.append('<text x="36" y="98" fill="%s" font-size="15" font-weight="bold">%s</text>'
+               % (VERDICT_COLOUR.get(verdict, "#e8ebf0"),
+                  _esc(("HANG - %d request(s) never got a reply" % len(payload["hangs"]))
+                       if verdict == "hang" else verdict.upper())))
+
+    for e in payload["edges"]:
+        a, b = e["from"], e["to"]
+        if a not in pos or b not in pos or a == b:
+            continue
+        x1, y1 = pos[a][0] + bw, pos[a][1] + bh // 2
+        x2, y2 = pos[b][0], pos[b][1] + bh // 2
+        if x2 < x1:  # a back edge: go round underneath
+            mid = pos[a][1] + bh + 26
+            d = "M%d,%d C%d,%d %d,%d %d,%d" % (x1 - bw // 2, y1, x1 - bw // 2, mid,
+                                               x2 + bw // 2, mid, x2 + bw // 2, y2)
+            out.append('<path d="%s" fill="none" stroke="%s" stroke-width="1.6" '
+                       'marker-end="url(#a)"%s/>'
+                       % (d, "#ff5f56" if e["kind"] == "hang" else "#6e7681",
+                          ' stroke-dasharray="5 4"' if e["kind"] != "hang" else ""))
+        else:
+            out.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-width="1.6" '
+                       'marker-end="url(#a)"%s/>'
+                       % (x1 + 2, y1, x2 - 6, y2,
+                          "#ff5f56" if e["kind"] == "hang" else "#6e7681",
+                          "" if e["kind"] == "hang" else ' stroke-dasharray="5 4"'))
+
+    for name in order:
+        x, y = pos[name]
+        p = procs[name]
+        stroke = STATE_COLOUR.get(p["state"], "#6e7681")
+        dash = ' stroke-dasharray="4 4"' if p["state"] == "exited" else ""
+        out.append('<rect x="%d" y="%d" width="%d" height="%d" rx="8" fill="#161a22" '
+                   'stroke="%s" stroke-width="1.6"%s/>' % (x, y, bw, bh, stroke, dash))
+        out.append('<text x="%d" y="%d" fill="#e8ebf0" font-size="16">%s</text>'
+                   % (x + 14, y + 26, _esc(name)))
+        out.append('<text x="%d" y="%d" fill="%s" font-size="12.5">%s</text>'
+                   % (x + 14, y + 48, stroke, _esc(p["state"])))
+        detail = p["detail"] or ""
+        if len(detail) > 24:
+            detail = detail[:23] + "\u2026"
+        out.append('<text x="%d" y="%d" fill="#8b93a3" font-size="12.5">%s</text>'
+                   % (x + 14, y + 68, _esc(detail)))
+
+    y = top + bh + 44
+    for note in notes or ["nothing is blocked."]:
+        out.append('<text x="36" y="%d" fill="#a9b0be" font-size="13">%s</text>'
+                   % (y, _esc(note)))
+        y += 22
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+HTML_PAGE = """<!doctype html>
+<meta charset="utf-8">
+<title>qnxc - %(run)s</title>
+<style>
+  body { margin: 0; padding: 24px; background: #10131a; color: #e8ebf0;
+         font: 14px/1.5 "DejaVu Sans Mono", Menlo, Consolas, monospace; }
+  h1 { font-size: 15px; font-weight: normal; color: #8b93a3; margin: 0 0 16px; }
+  .legend { margin-top: 18px; color: #8b93a3; font-size: 12.5px; }
+</style>
+<h1>qnxc run graph</h1>
+%(svg)s
+<div class="legend">red border: blocked waiting for a reply &middot;
+grey border: idle in MsgReceive &middot; dashed: process gone &middot;
+red arrow: a request that never got its reply</div>
+"""
+
+
+def cmd_export(args):
+    root = args.run_dir
+    with open(os.path.join(root, "run.json")) as fh:
+        meta = json.load(fh)
+    meta["run_dir"] = root
+    m = analyse(read_trace(root),
+                {p["pid"]: p["name"] for p in meta["procs"] if p["pid"] > 0},
+                {p["pid"]: p.get("exit") for p in meta["procs"]
+                 if p["pid"] > 0 and not p.get("daemon")},
+                {p["pid"]: os.path.join(root, "logs", p["name"] + ".log")
+                 for p in meta["procs"] if p["pid"] > 0})
+    payload = graph_payload(m, meta, meta.get("timed_out", False))
+    svg = svg_graph(payload)
+    out = args.out or os.path.join(root, "graph.svg")
+    if out.endswith(".html"):
+        body = HTML_PAGE % {"run": _esc(payload["run_dir"]), "svg": svg}
+    else:
+        body = svg
+    with open(out, "w") as fh:
+        fh.write(body)
+    print("wrote %s" % out)
+    return 0
+
+
 def serve(root, port=0, quiet=False):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -804,6 +984,11 @@ def main(argv):
     v.add_argument("--no-color", action="store_true")
     v.add_argument("--color", action="store_true")
 
+    e = sub.add_parser("export", help="write the run graph as a standalone SVG or HTML file")
+    e.add_argument("run_dir")
+    e.add_argument("out", nargs="?", default=None,
+                   help="output file, .svg (default) or .html")
+
     p = sub.add_parser("report", help="re-render a finished run")
     p.add_argument("run_dir")
     p.add_argument("--json", action="store_true")
@@ -813,6 +998,8 @@ def main(argv):
     args = ap.parse_args(argv)
     if args.cmd == "init":
         return cmd_init(args)
+    if args.cmd == "export":
+        return cmd_export(args)
     if args.no_color:
         USE_COLOR = False
     elif getattr(args, "color", False):

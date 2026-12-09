@@ -49,16 +49,44 @@ receive that never answered.
 
 ```
 make                                   # builds lib/libqnxc.so and the examples
+./cli/qnxc init examples/pump          # write a starter qnxc.json from the sources
 ./cli/qnxc run examples/pump           # a clean run
 ./cli/qnxc run examples/pump --config leak.json
 ./cli/qnxc run examples/chain --config leak.json
 ./cli/qnxc run examples/pump --config timeout.json
 ./cli/qnxc run examples/chain --view   # live wait-for graph while it runs
+./cli/qnxc run examples/chain --serve  # the same graph in a browser
+./cli/qnxc export <run-dir> graph.svg  # or graph.html: one file, no script
 make test
 ```
 
 `qnxc run` exits 0 when every request was answered, 1 when a request was never
 answered or a send timed out, so it drops into CI unchanged.
+
+## From your sources to a verdict
+
+Ten lines, starting from a directory of QNX programs that you already build:
+
+```
+cd your-qnx-project                       # your server and client sources
+make                                      # build them the way you always do
+/path/to/qnxc/cli/qnxc init .             # writes qnxc.json from the *.c here
+$EDITOR qnxc.json                         # daemon, delay_ms, arguments
+/path/to/qnxc/cli/qnxc run .              # exit 0 clean, 1 for a hang
+/path/to/qnxc/cli/qnxc run . --config alt.json
+/path/to/qnxc/cli/qnxc run . --serve      # wait-for graph in a browser
+/path/to/qnxc/cli/qnxc export <run-dir> graph.svg
+/path/to/qnxc/cli/qnxc report <run-dir>   # re-render any finished run
+echo $?                                   # 0 or 1, straight into CI
+```
+
+`qnxc init` reads the `*.c` in the directory and sorts them by what they call: a
+program that calls `name_attach` is a server and starts first, a program that only
+calls `MsgSend` or `name_open` is a client and starts last with a 200 ms delay. It
+does not read your build system and it cannot know your startup order, so treat the
+file it writes as a starting point: add `"daemon": true` to a server that never
+exits, raise `delay_ms` for a slow one, pass arguments in `cmd`. `--force`
+overwrites an existing `qnxc.json`.
 
 ## What it reports
 
@@ -126,6 +154,11 @@ Events: `chan.create`, `name.attach`, `name.open`, `connect`, `send.start`,
 Processes are started in order with `QNXC_ROOT` pointing at the run directory.
 The run ends when every non-`daemon` process exits; daemons are then stopped.
 
+`qnxc init <dir>` writes that file for you from the `*.c` in the directory, then
+you edit it. The two examples keep hand-written configs because they carry the
+fault switches: `leak.json` starts `act` with `--leak-above`, `timeout.json` sets
+a send timeout, `peergone.json` never starts the server.
+
 ## Building for QNX 8.0
 
 The sources are ordinary QNX sources: they include `<sys/neutrino.h>` and call the
@@ -146,6 +179,28 @@ provided but was **not** run in this environment: QNX SDP 8.0 is licensed per
 machine and no QNX runtime was available. No result in this repository comes from
 a QNX target, and qnxc makes no claim about how anything performs on QNX.
 
+## In CI
+
+`qnxc run` exits 0 when every request was answered and 1 when one was not, so one
+step is the whole integration:
+
+```yaml
+name: message flow
+on: [push, pull_request]
+jobs:
+  qnxc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make
+      - run: ./cli/qnxc run examples/chain --config leak.json --no-color
+```
+
+That step fails on a reply leak, a send timeout, a failed send or a program that
+exits non-zero, and prints the `file:line` of the receive that never answered.
+Point the last line at your own directory and config; drop `--no-color` when a
+human reads the log.
+
 ## Limits
 
 - One thread may receive on a channel at a time; one send may be outstanding per
@@ -159,6 +214,15 @@ a QNX target, and qnxc makes no claim about how anything performs on QNX.
   deadlines are met.
 - The name registry is a file per name, not a name server: no `name_locate`
   queries, no global node.
+
+## The corpus
+
+`corpus/chronoshield` holds four QNX programs from another project, unchanged,
+with a `qnxc.json` that runs them: 94 sends, all replied. It is there as real
+code rather than a toy, and running it is what exposed two gaps in the shim, a
+missing `EOK` and a `SchedSet` that takes four arguments, both now implemented.
+It did not expose a defect in that code's message flow, and nothing here is a
+claim that there is one.
 
 ## The QNX connection
 

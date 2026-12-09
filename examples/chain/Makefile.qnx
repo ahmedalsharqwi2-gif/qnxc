@@ -1,0 +1,12 @@
+# QNX 8.0 build:  source ~/qnx800/qnxsdp-env.sh && make -f Makefile.qnx
+QNX_SDP ?= $(HOME)/qnx800
+QCC     ?= $(QNX_SDP)/host/linux/x86_64/usr/bin/qcc
+QCCFLAGS = -Vgcc_ntox86_64 -O2 -g -Wall
+BINS     = act ctrl run
+
+all: $(BINS)
+%: %.c
+	$(QCC) $(QCCFLAGS) -o $@ $<
+clean:
+	rm -f $(BINS)
+.PHONY: all clean

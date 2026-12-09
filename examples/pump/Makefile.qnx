@@ -1,0 +1,20 @@
+# QNX 8.0 build. Run from a QNX SDP 8.0 environment:
+#   source ~/qnx800/qnxsdp-env.sh
+#   make -f Makefile.qnx
+# Target: x86_64, QNX SDP 8.0, toolchain qcc -Vgcc_ntox86_64.
+QNX_SDP ?= $(HOME)/qnx800
+QCC     ?= $(QNX_SDP)/host/linux/x86_64/usr/bin/qcc
+QCCFLAGS = -Vgcc_ntox86_64 -O2 -g -Wall
+
+all: pumpd probe
+
+pumpd: pumpd.c
+	$(QCC) $(QCCFLAGS) -o $@ $<
+
+probe: probe.c
+	$(QCC) $(QCCFLAGS) -o $@ $<
+
+clean:
+	rm -f pumpd probe
+
+.PHONY: all clean

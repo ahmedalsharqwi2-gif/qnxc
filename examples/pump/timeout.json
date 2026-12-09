@@ -1,0 +1,7 @@
+{
+  "run": { "timeout_ms": 4000 },
+  "procs": [
+    { "name": "pumpd", "cmd": ["./pumpd", "--leak-after", "2"], "daemon": true },
+    { "name": "probe", "cmd": ["./probe", "3", "--timeout-ms", "500"], "delay_ms": 150 }
+  ]
+}

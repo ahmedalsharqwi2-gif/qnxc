@@ -1,0 +1,7 @@
+{
+  "run": { "timeout_ms": 4000 },
+  "procs": [
+    { "name": "pumpd", "cmd": ["./pumpd", "--stop-after", "2"] },
+    { "name": "probe", "cmd": ["./probe", "6"], "delay_ms": 150 }
+  ]
+}

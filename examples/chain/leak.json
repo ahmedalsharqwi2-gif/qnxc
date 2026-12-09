@@ -1,0 +1,8 @@
+{
+  "run": { "timeout_ms": 4000 },
+  "procs": [
+    { "name": "act",  "cmd": ["./act", "--leak-above", "100"], "daemon": true },
+    { "name": "ctrl", "cmd": ["./ctrl"], "daemon": true, "delay_ms": 100 },
+    { "name": "run",  "cmd": ["./run", "3"], "delay_ms": 200 }
+  ]
+}

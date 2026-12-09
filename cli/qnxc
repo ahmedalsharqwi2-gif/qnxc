@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""qnxc - run QNX message-passing code on the host and see where it hangs.
+
+Usage:
+  qnxc run <dir> [--config FILE] [--timeout MS] [--view] [--json] [--no-color]
+  qnxc report <run-dir> [--json] [--no-color]
+
+A run directory holds qnxc.json:
+
+  { "run": { "timeout_ms": 4000 },
+    "procs": [ { "name": "pumpd", "cmd": ["./pumpd"] },
+               { "name": "probe", "cmd": ["./probe", "3"], "delay_ms": 150 } ] }
+
+Every process is started with QNXC_ROOT pointing at the run directory, so the
+shim's channel sockets, name entries and trace files live there and nowhere
+else. Nothing is left behind outside <dir>/.qnxc/.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+DEFAULT_TIMEOUT_MS = 4000
+
+USE_COLOR = True
+
+
+def c(text, code):
+    if not USE_COLOR:
+        return text
+    return "\033[%sm%s\033[0m" % (code, text)
+
+
+def bold(t):
+    return c(t, "1")
+
+
+def dim(t):
+    return c(t, "2")
+
+
+def red(t):
+    return c(t, "31;1")
+
+
+def green(t):
+    return c(t, "32;1")
+
+
+def yellow(t):
+    return c(t, "33;1")
+
+
+def cyan(t):
+    return c(t, "36")
+
+
+# --------------------------------------------------------------------- config
+
+
+def load_config(target, config_name):
+    path = config_name
+    if not os.path.isabs(path):
+        path = os.path.join(target, config_name)
+    if not os.path.exists(path):
+        sys.exit("qnxc: no config at %s" % path)
+    with open(path) as fh:
+        cfg = json.load(fh)
+    procs = cfg.get("procs") or []
+    if not procs:
+        sys.exit("qnxc: %s lists no procs" % path)
+    for p in procs:
+        if "name" not in p or "cmd" not in p:
+            sys.exit("qnxc: every proc needs name and cmd (%s)" % path)
+        if isinstance(p["cmd"], str):
+            p["cmd"] = [p["cmd"]]
+    return path, cfg
+
+
+# ------------------------------------------------------------------ launching
+
+
+class Runner:
+    def __init__(self, target, cfg, cfg_path, keep=False):
+        self.target = os.path.abspath(target)
+        self.cfg = cfg
+        self.cfg_path = cfg_path
+        self.keep = keep
+        self.procs = []
+        self.started = {}
+        self.run_dir = None
+        self.t0 = None
+
+    def prepare(self):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        root = os.path.join(self.target, ".qnxc")
+        self.run_dir = os.path.join(root, stamp)
+        k = 1
+        while os.path.exists(self.run_dir):
+            k += 1
+            self.run_dir = os.path.join(root, "%s-%d" % (stamp, k))
+        for sub in ("trace", "ch", "name", "logs"):
+            os.makedirs(os.path.join(self.run_dir, sub), exist_ok=True)
+        self.root = self.run_dir
+        self.timeout_ms = int(self.cfg.get("run", {}).get("timeout_ms", DEFAULT_TIMEOUT_MS))
+
+    def launch(self):
+        env = dict(os.environ)
+        env["QNXC_ROOT"] = self.root
+        self.t0 = time.time()
+        for spec in self.cfg["procs"]:
+            delay = spec.get("delay_ms", 0) / 1000.0
+            if delay:
+                time.sleep(delay)
+            log = open(os.path.join(self.root, "logs", spec["name"] + ".log"), "wb")
+            try:
+                p = subprocess.Popen(
+                    spec["cmd"],
+                    cwd=self.target,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except FileNotFoundError:
+                log.write(("qnxc: cannot execute %s\n" % spec["cmd"][0]).encode())
+                log.close()
+                self.procs.append({"name": spec["name"], "pid": -1, "proc": None,
+                                   "cmd": spec["cmd"], "log": log.name,
+                                   "daemon": bool(spec.get("daemon", False)),
+                                   "exit": None})
+                continue
+            self.procs.append({"name": spec["name"], "pid": p.pid, "proc": p,
+                               "cmd": spec["cmd"], "log": log.name,
+                               "daemon": bool(spec.get("daemon", False)),
+                               "exit": None})
+            self.started[spec["name"]] = p.pid
+            log.close()
+
+    def running(self, include_daemons=False):
+        out = []
+        for p in self.procs:
+            if not p["proc"] or p["proc"].poll() is not None:
+                continue
+            if include_daemons or not p.get("daemon"):
+                out.append(p)
+        return out
+
+    def wait(self, view=False):
+        """Wait for the non-daemon processes, then stop the daemons."""
+        deadline = self.t0 + self.timeout_ms / 1000.0
+        while self.running() and time.time() < deadline:
+            if view:
+                self.draw_live()
+            time.sleep(0.12)
+        timed_out = bool(self.running())
+        self.wall_s = time.time() - self.t0
+        self.kill()
+        for p in self.procs:
+            if p["proc"]:
+                try:
+                    p["proc"].wait(timeout=2)
+                except Exception:
+                    pass
+                p["exit"] = p["proc"].returncode
+        return timed_out
+
+    def kill(self):
+        for p in self.procs:
+            if p["proc"] and p["proc"].poll() is None:
+                try:
+                    os.killpg(os.getpgid(p["proc"].pid), signal.SIGTERM)
+                except Exception:
+                    pass
+        time.sleep(0.2)
+        for p in self.procs:
+            if p["proc"] and p["proc"].poll() is None:
+                try:
+                    os.killpg(os.getpgid(p["proc"].pid), signal.SIGKILL)
+                except Exception:
+                    pass
+
+    def draw_live(self):
+        events = read_trace(self.root)
+        model = analyse(events, {p["pid"]: p["name"] for p in self.procs if p["pid"] > 0})
+        lines = []
+        lines.append(bold("qnxc live") + dim("  %s" % os.path.basename(self.root)))
+        for pid, name in model.pid_names.items():
+            state, detail = proc_state(model, pid)
+            colour = {"REPLY-blocked": red, "SEND-blocked": yellow,
+                      "HANDLING": cyan, "RECEIVE-waiting": dim,
+                      "exited": dim, "RUN": dim}.get(state, dim)
+            lines.append("  %-10s pid %-7d %-16s %s" % (name, pid, colour(state), detail))
+        out = "\033[H\033[J" + "\n".join(lines) + "\n"
+        sys.stdout.write(out)
+        sys.stdout.flush()
+
+    def save_meta(self, timed_out):
+        meta = {
+            "config": self.cfg_path,
+            "target": self.target,
+            "timeout_ms": self.timeout_ms,
+            "timed_out": timed_out,
+            "wall_s": round(getattr(self, "wall_s", 0.0), 3),
+            "procs": [{"name": p["name"], "pid": p["pid"], "cmd": p["cmd"],
+                       "daemon": p.get("daemon", False), "exit": p.get("exit")}
+                      for p in self.procs],
+        }
+        with open(os.path.join(self.root, "run.json"), "w") as fh:
+            json.dump(meta, fh, indent=2)
+        return meta
+
+
+# -------------------------------------------------------------------- tracing
+
+
+def read_trace(root):
+    trace_dir = os.path.join(root, "trace")
+    events = []
+    if not os.path.isdir(trace_dir):
+        return events
+    for fn in os.listdir(trace_dir):
+        if not fn.endswith(".jsonl"):
+            continue
+        try:
+            with open(os.path.join(trace_dir, fn)) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+    events.sort(key=lambda e: e.get("t", 0))
+    return events
+
+
+class Model(object):
+    def __init__(self):
+        self.pid_names = {}
+        self.chans = {}
+        self.conns = {}
+        self.names = {}
+        self.sends = []
+        self.recvs = {}
+        self.replies = {}
+        self.last_recv_wait = {}
+        self.sched = {}
+        self.exit_codes = {}
+        self.events = []
+
+
+def analyse(events, pid_names, exit_codes=None):
+    m = Model()
+    m.pid_names = dict(pid_names)
+    m.exit_codes = dict(exit_codes or {})
+    m.events = events
+    open_send = {}
+    for e in events:
+        ev = e.get("ev")
+        pid = e.get("pid")
+        if pid is not None and pid not in m.pid_names:
+            m.pid_names[pid] = "pid-%d" % pid
+        if ev == "chan.create":
+            m.chans[(pid, e["chid"])] = e["t"]
+        elif ev == "name.attach":
+            m.names[e["name"]] = (pid, e["chid"])
+        elif ev == "name.open":
+            pass
+        elif ev == "connect":
+            m.conns[(pid, e["coid"])] = (e["peer_pid"], e["peer_chid"])
+        elif ev == "send.start":
+            rec = {"pid": pid, "coid": e["coid"], "seq": e.get("seq"),
+                   "at": e.get("at", "?"), "nbytes": e.get("nbytes"), "t0": e["t"],
+                   "end": None}
+            m.sends.append(rec)
+            open_send[(pid, e["coid"])] = rec
+        elif ev in ("send.end", "send.timeout", "send.error", "send.fail"):
+            rec = open_send.pop((pid, e["coid"]), None)
+            if rec is not None:
+                rec["end"] = {"kind": ev, "t": e["t"], "err": e.get("err"),
+                              "status": e.get("status")}
+        elif ev == "recv.wait":
+            m.last_recv_wait[pid] = (e["chid"], e.get("at", "?"), e["t"])
+        elif ev == "recv.msg":
+            m.recvs[e["rcvid"]] = {"pid": pid, "chid": e["chid"],
+                                   "from_pid": e["from_pid"], "seq": e.get("seq"),
+                                   "at": e.get("at", "?"), "t": e["t"],
+                                   "nbytes": e.get("nbytes")}
+        elif ev in ("reply", "error"):
+            m.replies[e["rcvid"]] = {"kind": ev, "status": e.get("status"),
+                                     "at": e.get("at", "?"), "t": e["t"]}
+        elif ev == "sched.set":
+            m.sched[pid] = (e.get("policy"), e.get("prio"))
+    return m
+
+
+def proc_state(m, pid):
+    out = [s for s in m.sends if s["pid"] == pid and s["end"] is None]
+    if out:
+        s = out[-1]
+        peer = m.conns.get((pid, s["coid"]))
+        who = m.pid_names.get(peer[0], "?") if peer else "?"
+        chid = peer[1] if peer else "?"
+        return "REPLY-blocked", "%s -> %s chid %s" % (s["at"], who, chid)
+    handling = [r for rv, r in m.recvs.items() if r["pid"] == pid and rv not in m.replies]
+    if handling:
+        r = handling[-1]
+        return "HANDLING", "rcvid %s from %s at %s" % (
+            [rv for rv, x in m.recvs.items() if x is r][0],
+            m.pid_names.get(r["from_pid"], "?"), r["at"])
+    if pid in m.exit_codes:
+        return "exited", "status %s" % m.exit_codes[pid]
+    wait = m.last_recv_wait.get(pid)
+    if wait:
+        return "RECEIVE-waiting", "chid %s at %s" % (wait[0], wait[1])
+    return "RUN", ""
+
+
+def hangs(m):
+    out = []
+    last_t = max([e.get("t", 0) for e in m.events] or [0])
+    for s in m.sends:
+        if s["end"] is not None:
+            continue
+        peer = m.conns.get((s["pid"], s["coid"]))
+        rec = None
+        for rv, r in m.recvs.items():
+            if r["from_pid"] == s["pid"] and s["seq"] is not None and r["seq"] == s["seq"]:
+                rec = (rv, r)
+                break
+        entry = {"sender": m.pid_names.get(s["pid"], "?"), "sender_pid": s["pid"],
+                 "blocked_s": round((last_t - s["t0"]) / 1e9, 3) if last_t else None,
+                 "send_at": s["at"], "nbytes": s["nbytes"],
+                 "peer": m.pid_names.get(peer[0], "?") if peer else None,
+                 "peer_pid": peer[0] if peer else None,
+                 "chid": peer[1] if peer else None}
+        if rec is not None:
+            rv, r = rec
+            rep = m.replies.get(rv)
+            same_site = sum(1 for k, v in m.replies.items()
+                            if m.recvs.get(k, {}).get("at") == r["at"])
+            entry.update({
+                "kind": "reply-leak",
+                "receive_at": r["at"],
+                "receive_pid": m.pid_names.get(r["pid"], "?"),
+                "same_site_replies": same_site,
+                "peer_state": proc_state(m, r["pid"])[0],
+            })
+        elif peer is None:
+            entry.update({"kind": "unknown-peer"})
+        elif (peer[0], peer[1]) not in m.chans:
+            entry.update({"kind": "no-channel"})
+        else:
+            upstream = [x for x in m.sends if x["pid"] == peer[0] and x["end"] is None]
+            if upstream:
+                u = upstream[-1]
+                up_peer = m.conns.get((peer[0], u["coid"]))
+                entry.update({
+                    "kind": "peer-blocked-upstream",
+                    "peer_at": u["at"],
+                    "peer_waiting_on": m.pid_names.get(up_peer[0], "?") if up_peer else "?",
+                    "peer_waiting_chid": up_peer[1] if up_peer else "?",
+                })
+            else:
+                entry.update({"kind": "not-received"})
+        out.append(entry)
+    return out
+
+
+def failures(m):
+    return [{"sender": m.pid_names.get(s["pid"], "?"), "send_at": s["at"],
+             "err": s["end"].get("err")} for s in m.sends
+            if s["end"] and s["end"]["kind"] in ("send.fail", "send.error")]
+
+
+def timeouts(m):
+    return [{"sender": m.pid_names.get(s["pid"], "?"), "send_at": s["at"],
+             "err": s["end"].get("err")} for s in m.sends
+            if s["end"] and s["end"]["kind"] == "send.timeout"]
+
+
+# ------------------------------------------------------------------- render
+
+
+def render_text(m, meta, timed_out):
+    lines = []
+    lines.append(bold("qnxc") + "  " + dim(os.path.basename(meta["target"]) + " / " + os.path.basename(meta["config"])))
+    lines.append(dim("run    %s   wall %.2fs   timeout %dms%s" % (
+        meta["run_dir"], meta["wall_s"], meta["timeout_ms"],
+        "  (killed)" if timed_out else "")))
+    lines.append("")
+    for pid, name in m.pid_names.items():
+        state, detail = proc_state(m, pid)
+        colour = {"REPLY-blocked": red, "SEND-blocked": yellow,
+                  "HANDLING": cyan, "RECEIVE-waiting": dim, "exited": dim}.get(state, dim)
+        lines.append("  %-10s pid %-7d %-16s %s" % (name, pid, colour(state), detail))
+
+    h = hangs(m)
+    to = timeouts(m)
+    fa = failures(m)
+    lines.append("")
+    if not h and not to and not fa:
+        lines.append(green("VERDICT  clean") + dim("  %d sends, all replied" %
+                     sum(1 for s in m.sends if s["end"] and s["end"]["kind"] == "send.end")))
+        return "\n".join(lines)
+
+    if h:
+        lines.append(red("VERDICT  HANG") + "  %d request%s never got a reply" %
+                     (len(h), "" if len(h) == 1 else "s"))
+        lines.append("")
+        for e in h:
+            if e["kind"] == "reply-leak":
+                lines.append("  %s  --waiting for reply-->  %s  (never replied at %s)" % (
+                    bold(e["sender"]), bold(e["peer"]), e["receive_at"]))
+            elif e["kind"] == "peer-blocked-upstream":
+                lines.append("  %s  --waiting for reply-->  %s  --then-->  %s" % (
+                    bold(e["sender"]), bold(e["peer"]), bold(e["peer_waiting_on"])))
+        for e in h:
+            lines.append("")
+            lines.append("  %s (%s) sent %s bytes to %s chid %s at %s" % (
+                bold(e["sender"]), e["sender_pid"], e["nbytes"], e["peer"], e["chid"],
+                e["send_at"]))
+            if e.get("blocked_s"):
+                lines.append(dim("  blocked %ss when the run was stopped" % e["blocked_s"]))
+            if e["kind"] == "reply-leak":
+                lines.append("  %s received it at %s and never replied." % (
+                    e["receive_pid"], bold(e["receive_at"])))
+                if e["same_site_replies"]:
+                    lines.append("  %s replied to %d earlier message%s received at that "
+                                 "same site, so one path skips the reply." % (
+                                     e["receive_pid"], e["same_site_replies"],
+                                     "" if e["same_site_replies"] == 1 else "s"))
+                else:
+                    lines.append("  %s has not replied to anything received at that site." %
+                                 e["receive_pid"])
+            elif e["kind"] == "no-channel":
+                lines.append("  %s has no channel %s: it never called ChannelCreate or "
+                             "name_attach." % (e["peer"], e["chid"]))
+            elif e["kind"] == "peer-blocked-upstream":
+                lines.append("  %s never came back to MsgReceive: it is itself blocked in "
+                             "a send at %s, waiting on %s chid %s." % (
+                                 e["peer"], bold(e["peer_at"]), e["peer_waiting_on"],
+                                 e["peer_waiting_chid"]))
+            elif e["kind"] == "not-received":
+                lines.append("  %s never received it: no MsgReceive returned it." % e["peer"])
+            else:
+                lines.append("  the connection has no known peer.")
+    if fa:
+        lines.append("")
+        lines.append(yellow("FAILED") + "  %d send%s could not complete" %
+                     (len(fa), "" if len(fa) == 1 else "s"))
+        for e in fa:
+            lines.append("  %s at %s: %s" % (e["sender"], e["send_at"], e["err"]))
+    if to:
+        lines.append("")
+        lines.append(yellow("TIMEOUTS") + "  %d send%s hit TimerTimeout" %
+                     (len(to), "" if len(to) == 1 else "s"))
+        for e in to:
+            lines.append("  %s at %s: %s" % (e["sender"], e["send_at"], e["err"]))
+    return "\n".join(lines)
+
+
+def render_json(m, meta, timed_out):
+    return json.dumps({
+        "run_dir": meta["run_dir"],
+        "config": meta["config"],
+        "target": meta["target"],
+        "wall_s": meta["wall_s"],
+        "timeout_ms": meta["timeout_ms"],
+        "killed": timed_out,
+        "procs": [{"name": n, "pid": p, "state": proc_state(m, p)[0],
+                   "detail": proc_state(m, p)[1]} for p, n in m.pid_names.items()],
+        "sends": len(m.sends),
+        "replies": len(m.replies),
+        "hangs": hangs(m),
+        "timeouts": timeouts(m),
+        "failures": failures(m),
+        "verdict": ("hang" if hangs(m) else "failed" if failures(m)
+                    else "timeout" if timeouts(m) else "clean"),
+    }, indent=2)
+
+
+# --------------------------------------------------------------------- main
+
+
+def cmd_run(args):
+    target = args.dir
+    cfg_path, cfg = load_config(target, args.config)
+    if args.timeout:
+        cfg.setdefault("run", {})["timeout_ms"] = args.timeout
+    runner = Runner(target, cfg, cfg_path)
+    runner.prepare()
+
+    def on_signal(signum, frame):
+        runner.kill()
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, on_signal)
+    runner.launch()
+    timed_out = runner.wait(view=args.view)
+    meta = runner.save_meta(timed_out)
+    meta["run_dir"] = os.path.relpath(runner.run_dir, os.getcwd())
+    if args.view:
+        sys.stdout.write("\033[H\033[J")
+
+    m = analyse(read_trace(runner.root),
+                {p["pid"]: p["name"] for p in runner.procs if p["pid"] > 0},
+                {p["pid"]: p["exit"] for p in runner.procs
+                 if p["pid"] > 0 and not p.get("daemon")})
+    if args.json:
+        print(render_json(m, meta, timed_out))
+    else:
+        print(render_text(m, meta, timed_out))
+    bad = hangs(m) or timeouts(m) or failures(m)
+    return 1 if bad else 0
+
+
+def cmd_report(args):
+    root = args.run_dir
+    with open(os.path.join(root, "run.json")) as fh:
+        meta = json.load(fh)
+    meta["run_dir"] = root
+    m = analyse(read_trace(root),
+                {p["pid"]: p["name"] for p in meta["procs"] if p["pid"] > 0},
+                {p["pid"]: p.get("exit") for p in meta["procs"]
+                 if p["pid"] > 0 and not p.get("daemon")})
+    if args.json:
+        print(render_json(m, meta, meta.get("timed_out", False)))
+    else:
+        print(render_text(m, meta, meta.get("timed_out", False)))
+    bad = hangs(m) or timeouts(m) or failures(m)
+    return 1 if bad else 0
+
+
+def main(argv):
+    global USE_COLOR
+    ap = argparse.ArgumentParser(prog="qnxc", description="Run QNX message-passing code on the host and see where it hangs.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="run a program set and report")
+    r.add_argument("dir")
+    r.add_argument("--config", default="qnxc.json")
+    r.add_argument("--timeout", type=int, default=0, help="run timeout in ms")
+    r.add_argument("--view", action="store_true", help="live wait-for graph while running")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("--no-color", action="store_true")
+    r.add_argument("--color", action="store_true", help="force colour even when not a tty")
+
+    p = sub.add_parser("report", help="re-render a finished run")
+    p.add_argument("run_dir")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--color", action="store_true", help="force colour even when not a tty")
+
+    args = ap.parse_args(argv)
+    if args.no_color:
+        USE_COLOR = False
+    elif getattr(args, "color", False):
+        USE_COLOR = True
+    elif not sys.stdout.isatty():
+        USE_COLOR = False
+    if args.cmd == "run":
+        return cmd_run(args)
+    return cmd_report(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,22 @@
+{
+  "run": {
+    "timeout_ms": 4000
+  },
+  "procs": [
+    {
+      "name": "pumpd",
+      "cmd": [
+        "./pumpd"
+      ],
+      "daemon": true
+    },
+    {
+      "name": "probe",
+      "cmd": [
+        "./probe",
+        "3"
+      ],
+      "delay_ms": 150
+    }
+  ]
+}

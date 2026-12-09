@@ -13,6 +13,7 @@ lib/libqnxc.so: src/shim.c include/sys/neutrino.h include/sys/dispatch.h include
 
 examples: lib/libqnxc.so
 	$(MAKE) -C examples/pump
+	$(MAKE) -C examples/chain
 
 test: all
 	python3 tests/test_qnxc.py
@@ -20,5 +21,6 @@ test: all
 clean:
 	rm -rf lib
 	$(MAKE) -C examples/pump clean
+	$(MAKE) -C examples/chain clean
 
 .PHONY: all lib examples test clean

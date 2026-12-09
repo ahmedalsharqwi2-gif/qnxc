@@ -19,7 +19,12 @@ int main(int argc, char **argv)
 
     if (argc > 1) n = atoi(argv[1]);
 
-    coid = name_open(CTRL_NAME, 0);
+    for (i = 0; i < 100; i++) {
+        coid = name_open(CTRL_NAME, 0);
+        if (coid != -1)
+            break;
+        usleep(10000);
+    }
     if (coid == -1) { printf("run: cannot open %s\n", CTRL_NAME); return 1; }
 
     for (i = 0; i < n && i < 3; i++) {

@@ -60,7 +60,12 @@ int main(int argc, char **argv)
             n = atoi(argv[i]);
     }
 
-    coid = name_open(PUMP_NAME, 0);
+    for (i = 0; i < 100; i++) {
+        coid = name_open(PUMP_NAME, 0);
+        if (coid != -1)
+            break;
+        usleep(10000);
+    }
     if (coid == -1) {
         printf("probe: cannot open %s: %s\n", PUMP_NAME, strerror(errno));
         return 1;

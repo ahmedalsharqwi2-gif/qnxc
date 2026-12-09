@@ -257,12 +257,14 @@ class Model(object):
         self.sched = {}
         self.exit_codes = {}
         self.events = []
+        self.logs = {}
 
 
-def analyse(events, pid_names, exit_codes=None):
+def analyse(events, pid_names, exit_codes=None, logs=None):
     m = Model()
     m.pid_names = dict(pid_names)
     m.exit_codes = dict(exit_codes or {})
+    m.logs = dict(logs or {})
     m.events = events
     open_send = {}
     for e in events:
@@ -377,6 +379,22 @@ def hangs(m):
     return out
 
 
+def bad_exits(m):
+    out = []
+    for pid, code in m.exit_codes.items():
+        if code in (0, None):
+            continue
+        log = m.logs.get(pid)
+        tail = ""
+        if log and os.path.exists(log):
+            with open(log, errors="replace") as fh:
+                lines = [l.rstrip("\n") for l in fh if l.strip()]
+            tail = lines[-1] if lines else ""
+        out.append({"name": m.pid_names.get(pid, "?"), "pid": pid, "exit": code,
+                    "log": tail})
+    return out
+
+
 def failures(m):
     return [{"sender": m.pid_names.get(s["pid"], "?"), "send_at": s["at"],
              "err": s["end"].get("err")} for s in m.sends
@@ -408,8 +426,9 @@ def render_text(m, meta, timed_out):
     h = hangs(m)
     to = timeouts(m)
     fa = failures(m)
+    bx = bad_exits(m)
     lines.append("")
-    if not h and not to and not fa:
+    if not h and not to and not fa and not bx:
         lines.append(green("VERDICT  clean") + dim("  %d sends, all replied" %
                      sum(1 for s in m.sends if s["end"] and s["end"]["kind"] == "send.end")))
         return "\n".join(lines)
@@ -455,12 +474,15 @@ def render_text(m, meta, timed_out):
                 lines.append("  %s never received it: no MsgReceive returned it." % e["peer"])
             else:
                 lines.append("  the connection has no known peer.")
-    if fa:
+    if fa or bx:
         lines.append("")
-        lines.append(yellow("FAILED") + "  %d send%s could not complete" %
-                     (len(fa), "" if len(fa) == 1 else "s"))
+        lines.append(yellow("FAILED"))
         for e in fa:
-            lines.append("  %s at %s: %s" % (e["sender"], e["send_at"], e["err"]))
+            lines.append("  %s at %s: send could not complete (%s)" % (
+                e["sender"], e["send_at"], e["err"]))
+        for e in bx:
+            lines.append("  %s exited %s%s" % (e["name"], e["exit"],
+                         (": " + e["log"]) if e["log"] else ""))
     if to:
         lines.append("")
         lines.append(yellow("TIMEOUTS") + "  %d send%s hit TimerTimeout" %
@@ -485,7 +507,8 @@ def render_json(m, meta, timed_out):
         "hangs": hangs(m),
         "timeouts": timeouts(m),
         "failures": failures(m),
-        "verdict": ("hang" if hangs(m) else "failed" if failures(m)
+        "bad_exits": bad_exits(m),
+        "verdict": ("hang" if hangs(m) else "failed" if (failures(m) or bad_exits(m))
                     else "timeout" if timeouts(m) else "clean"),
     }, indent=2)
 
@@ -516,12 +539,13 @@ def cmd_run(args):
     m = analyse(read_trace(runner.root),
                 {p["pid"]: p["name"] for p in runner.procs if p["pid"] > 0},
                 {p["pid"]: p["exit"] for p in runner.procs
-                 if p["pid"] > 0 and not p.get("daemon")})
+                 if p["pid"] > 0 and not p.get("daemon")},
+                {p["pid"]: p["log"] for p in runner.procs if p["pid"] > 0})
     if args.json:
         print(render_json(m, meta, timed_out))
     else:
         print(render_text(m, meta, timed_out))
-    bad = hangs(m) or timeouts(m) or failures(m)
+    bad = hangs(m) or timeouts(m) or failures(m) or bad_exits(m)
     return 1 if bad else 0
 
 
@@ -533,12 +557,14 @@ def cmd_report(args):
     m = analyse(read_trace(root),
                 {p["pid"]: p["name"] for p in meta["procs"] if p["pid"] > 0},
                 {p["pid"]: p.get("exit") for p in meta["procs"]
-                 if p["pid"] > 0 and not p.get("daemon")})
+                 if p["pid"] > 0 and not p.get("daemon")},
+                {p["pid"]: os.path.join(root, "logs", p["name"] + ".log")
+                 for p in meta["procs"] if p["pid"] > 0})
     if args.json:
         print(render_json(m, meta, meta.get("timed_out", False)))
     else:
         print(render_text(m, meta, meta.get("timed_out", False)))
-    bad = hangs(m) or timeouts(m) or failures(m)
+    bad = hangs(m) or timeouts(m) or failures(m) or bad_exits(m)
     return 1 if bad else 0
 
 

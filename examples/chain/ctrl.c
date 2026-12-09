@@ -34,7 +34,12 @@ int main(void)
         if (rcvid == -1) break;
 
         if (act == -1) {
-            act = name_open(ACT_NAME, 0);
+            int tries;
+            for (tries = 0; tries < 100 && act == -1; tries++) {
+                act = name_open(ACT_NAME, 0);
+                if (act == -1)
+                    usleep(10000);
+            }
             if (act == -1) { MsgError(rcvid, ESRCH); continue; }
         }
         memset(&areq, 0, sizeof areq);

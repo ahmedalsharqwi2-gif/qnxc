@@ -1,0 +1,6 @@
+{
+  "run": { "timeout_ms": 2000 },
+  "procs": [
+    { "name": "probe", "cmd": ["./probe", "3"] }
+  ]
+}
